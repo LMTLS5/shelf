@@ -317,17 +317,18 @@ def serialize(msgs):
     return "\n\n".join(lines)
 
 
-def compact(cfg, sid, msgs, focus=""):
+def compact(cfg, sid, msgs, focus="", keep=None):
     """Summarize older messages and keep the recent ones as they are. Returns the new transcript,
     or None if there is nothing old enough to summarize."""
-    # Keep at least keep_recent_tokens of recent messages, cutting only before a user message
-    # so that tool calls and their results stay together.
+    # Keep at least `keep` tokens of recent messages (auto: keep_recent_tokens; manual: 0, which keeps the
+    # latest exchange), cutting only before a user message so tool calls and their results stay together.
+    keep = cfg["limits"]["keep_recent_tokens"] if keep is None else keep
     cut, size = len(msgs), 0
     for i in range(len(msgs) - 1, -1, -1):
         size += len(json.dumps(msgs[i])) / 4
         if msgs[i]["role"] == "user":
             cut = i
-            if size >= cfg["limits"]["keep_recent_tokens"]:
+            if size >= keep:
                 break
     first = msgs[0]["content"] if msgs else ""
     previous = first[len(SUMMARY_PREFIX):-len(SUMMARY_SUFFIX)] if isinstance(first, str) and first.startswith(SUMMARY_PREFIX) else ""
@@ -434,7 +435,7 @@ def main():
                 msgs = load(sid)
                 system = system_prompt(sid)
                 before = context_tokens(system, msgs)
-                new = compact(cfg, sid, msgs, a.compact)
+                new = compact(cfg, sid, msgs, a.compact, keep=0)
             print(f"Compacted: ~{before / 1000:.0f}k → ~{context_tokens(system, new) / 1000:.0f}k tokens." if new
                   else "Nothing to compact yet.")
             return 0
