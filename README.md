@@ -2,7 +2,7 @@
 
 **bash + SKILL.md is all you need.**
 
-A personal agent whose core is about 350 lines of Python. It has one tool, `bash`. Every other capability is a markdown skill.
+A personal agent whose core is only about 350 lines of Python. It has one tool, `bash`. Every other capability is from SKILLS.md.
 
 ## The idea
 
@@ -23,6 +23,8 @@ The agent can run bash, so it can call itself. That means everything an always-o
 | new abilities | the agent writes a new `SKILL.md` |
 | undo | `~/.agent` is a git repo, committed after every turn |
 
+That means we can achieve almost if not all capability of Hermes like always on agents but with very small readable understandable codebase. 
+
 ## Architecture
 
 ```
@@ -33,9 +35,9 @@ terminal ────────────┘      LLM <-> bash loop, then th
 
 - `agent.py`: the loop. Works with any OpenAI-compatible API. Each session's conversation is a JSONL file, and long ones are summarized when the context fills up. Messages that arrive mid-turn are added after the current tool call.
 - `tg.py`: the Telegram bridge, and the only long-running process.
-- `~/.agent/`: `SYSTEM.md`, `memory.md`, `skills/` ([agentskills.io](https://agentskills.io) format), `config.toml`.
+- `~/.agent/`: `SYSTEM.md`, `memory.md`, `skills/` (skills follow [agentskills.io](https://agentskills.io) format do you can install any skill from there), `config.toml`.
 
-The agent runs as your user, with full access to your files. Treat it like giving someone your shell.
+The agent runs as your user, with full access to your files. Treat it like giving someone your shell. 
 
 ## Install
 
