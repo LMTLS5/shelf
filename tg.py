@@ -3,6 +3,7 @@
 
   tg.py              long-poll the bot; relay the owner's messages to `agent -s tg`
   tg.py send "text"  message the owner (text may also come on stdin)
+  tg.py send-file PATH [caption]   send a file (images show as photos)
 
 Polling never waits for the agent: each message is queued for session `tg`, then a background thread runs
 `agent -s tg --queued`. If a turn is already running, it takes the message after its current tool call.
@@ -38,6 +39,18 @@ def send(text):
         except RuntimeError:  # malformed HTML: send it as plain text rather than lose it
             call("sendMessage", chat_id=OWNER, text=text[:cut])
         text = text[cut:].lstrip("\n")
+
+
+def send_file(path, caption=""):
+    """Send a file: images as photos (shown inline), anything else as a document."""
+    path = Path(path)
+    photo = path.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp") and path.stat().st_size < 10_000_000
+    method, field = ("sendPhoto", "photo") if photo else ("sendDocument", "document")
+    with open(path, "rb") as f:
+        data = requests.post(API + method, data={"chat_id": OWNER, "caption": caption[:1024]},
+                             files={field: (path.name, f)}, timeout=300).json()
+    if not data.get("ok"):
+        raise RuntimeError(f"telegram {method}: {data.get('description')}")
 
 
 def run_agent(*args):
@@ -112,6 +125,9 @@ def handle(msg):
             else:
                 notes.append(f"[owner sent a {kind} ({mime or '?'}), saved at {path}]")
     notes += [f"[image attached, also saved at {p}]" for p in images]
+    if reply := msg.get("reply_to_message"):  # the owner replied to (or quoted) an earlier message
+        quoted = (msg.get("quote") or {}).get("text") or reply.get("text") or reply.get("caption") or "(no text)"
+        notes.insert(0, f"[replying to: {quoted[:1000]}]")
     if not text and not notes:
         return send("(unsupported message type)")
     enqueue("tg", "\n".join([text or "(no caption)"] + notes), images)  # here, so messages keep their order
@@ -120,6 +136,12 @@ def handle(msg):
 
 def poll():
     log.info("polling for messages from chat %s", OWNER)
+    with contextlib.suppress(Exception):  # the menu shown when typing "/" in the chat
+        call("setMyCommands", commands=[
+            {"command": "new", "description": "Start a fresh conversation"},
+            {"command": "compact", "description": "Summarize older messages (optional focus)"},
+            {"command": "context", "description": "How much of the context window is used"},
+            {"command": "status", "description": "Bridge uptime and recent log"}])
     offset = None
     while True:
         try:
@@ -146,7 +168,9 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if not CFG.get("bot_token") or not OWNER:
         sys.exit("tg.py: set [telegram] bot_token and owner_chat_id in ~/.agent/config.toml")
-    if sys.argv[1:2] == ["send"]:
+    if sys.argv[1:2] == ["send-file"]:
+        send_file(sys.argv[2], " ".join(sys.argv[3:]))
+    elif sys.argv[1:2] == ["send"]:
         send(" ".join(sys.argv[2:]) or sys.stdin.read())
     else:
         poll()
