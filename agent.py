@@ -403,12 +403,19 @@ def main():
     ap.add_argument("--image", action="append", default=[], metavar="FILE", help="attach an image (repeatable)")
     ap.add_argument("--queued", action="store_true", help="add no message; run what is already queued")
     ap.add_argument("--compact", nargs="?", const="", metavar="FOCUS", help="compact the session now (optional focus)")
+    ap.add_argument("--context", action="store_true", help="show how much of the context window is used")
     ap.add_argument("message", nargs="*")
     a = ap.parse_args()
     sid = a.session
     if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", sid):
         ap.error(f"invalid session id {sid!r}")
     message = " ".join(a.message).strip()
+    if a.context:
+        cfg, msgs = load_config(), load(sid)
+        used, window, lim = context_tokens(system_prompt(sid), msgs), cfg["model"]["context_window"], cfg["limits"]
+        return print(f"Context: {used:,.0f} / {window:,} tokens ({used / window:.0%})\n"
+                     f"Auto-compacts at {lim['compact_at']:.0%}, keeping the last {lim['keep_recent_tokens']:,} tokens.\n"
+                     f"{len(msgs)} messages in session {sid}.")
     compacting = a.compact is not None
     if not message and not a.queued and not compacting and not sys.stdin.isatty():
         message = sys.stdin.read().strip()

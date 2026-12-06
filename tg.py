@@ -96,6 +96,8 @@ def handle(msg):
         return in_background("--new", "-s", "tg")
     if command == "/status":
         return send(status())
+    if command == "/context":
+        return in_background("-s", "tg", "--context")
     if command == "/compact":  # optional focus: /compact keep the deployment details
         return in_background("-s", "tg", f"--compact={text.partition(' ')[2].strip()}")
     images, notes = [], []
