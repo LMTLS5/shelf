@@ -1,0 +1,15 @@
+[model]
+base_url = "http://localhost:8000/v1"
+model = ""
+api_key = ""
+context_window = 128000
+
+[limits]
+max_steps = 50
+max_output_chars = 16000
+bash_timeout_default = 120
+compact_at = 0.7
+
+[telegram]
+bot_token = ""
+owner_chat_id = 0
