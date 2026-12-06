@@ -27,7 +27,7 @@ VISION = True  # set False for the rest of the run once the model rejects image 
 DEFAULTS = {
     "model": {"base_url": "http://localhost:8000/v1", "model": "", "api_key": "", "context_window": 128000},
     "limits": {"max_steps": 50, "max_output_chars": 16000, "bash_timeout_default": 120, "compact_at": 0.8,
-               "keep_recent_tokens": 20000},
+               "keep_recent_tokens": 10000},
 }
 
 BASH_TOOL = {"type": "function", "function": {
@@ -317,12 +317,12 @@ def serialize(msgs):
     return "\n\n".join(lines)
 
 
-def compact(cfg, sid, msgs, focus="", keep=None):
+def compact(cfg, sid, msgs, focus=""):
     """Summarize older messages and keep the recent ones as they are. Returns the new transcript,
     or None if there is nothing old enough to summarize."""
-    # Keep at least `keep` tokens of recent messages (auto: keep_recent_tokens; manual: 0, which keeps the
-    # latest exchange), cutting only before a user message so tool calls and their results stay together.
-    keep = cfg["limits"]["keep_recent_tokens"] if keep is None else keep
+    # Keep at least keep_recent_tokens of recent messages, cutting only before a user message
+    # so that tool calls and their results stay together.
+    keep = cfg["limits"]["keep_recent_tokens"]
     cut, size = len(msgs), 0
     for i in range(len(msgs) - 1, -1, -1):
         size += len(json.dumps(msgs[i])) / 4
@@ -435,7 +435,7 @@ def main():
                 msgs = load(sid)
                 system = system_prompt(sid)
                 before = context_tokens(system, msgs)
-                new = compact(cfg, sid, msgs, a.compact, keep=0)
+                new = compact(cfg, sid, msgs, a.compact)
             print(f"Compacted: ~{before / 1000:.0f}k → ~{context_tokens(system, new) / 1000:.0f}k tokens." if new
                   else "Nothing to compact yet.")
             return 0
