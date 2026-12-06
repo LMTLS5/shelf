@@ -9,7 +9,7 @@ Messages are queued per session. If a turn is already running there, it picks th
 its current tool call (and this process exits silently); otherwise this process runs the turn.
 """
 import argparse, base64, contextlib, datetime, fcntl, json, logging, mimetypes, os, re, signal
-import socket, subprocess, sys, tempfile, tomllib
+import socket, subprocess, sys, tempfile, time, tomllib
 from pathlib import Path
 
 import requests
@@ -25,7 +25,8 @@ log = logging.getLogger("agent")
 VISION = True  # set False for the rest of the run once the model rejects image input
 
 DEFAULTS = {
-    "model": {"base_url": "http://localhost:8000/v1", "model": "", "api_key": "", "context_window": 128000},
+    "model": {"base_url": "http://localhost:8000/v1", "model": "", "api_key": "", "context_window": 128000,
+              "timeout": 300},
     "limits": {"max_steps": 50, "max_output_chars": 16000, "bash_timeout_default": 120, "compact_at": 0.8,
                "keep_recent_tokens": 10000},
 }
@@ -141,7 +142,19 @@ def llm(cfg, system, messages, tools=True):
     if tools:
         body["tools"] = [BASH_TOOL]
     headers = {"Authorization": f"Bearer {m['api_key']}"} if m["api_key"] else {}
-    r = requests.post(m["base_url"].rstrip("/") + "/chat/completions", json=body, headers=headers, timeout=(10, 900))
+    for attempt in range(6):  # ride out a model server that is down, restarting or hung: ~6 minutes of retries
+        try:
+            r = requests.post(m["base_url"].rstrip("/") + "/chat/completions", json=body, headers=headers,
+                              timeout=(10, m["timeout"]))
+            if r.status_code not in (429, 500, 502, 503, 504):
+                break
+            error = f"HTTP {r.status_code}"
+        except (requests.ConnectionError, requests.Timeout) as e:
+            error = type(e).__name__
+        if attempt == 5:
+            raise RuntimeError(f"model server not responding ({error}), gave up after retrying")
+        log.warning("model server: %s; retrying in %ds", error, min(10 * 2 ** attempt, 120))
+        time.sleep(min(10 * 2 ** attempt, 120))
     if r.status_code >= 400 and VISION and "image" in r.text.lower():
         log.warning("model rejected image input; continuing without images")
         VISION = False

@@ -3,6 +3,7 @@ base_url = "http://localhost:8000/v1"
 model = ""
 api_key = ""
 context_window = 128000
+timeout = 300             # seconds to wait for a reply before retrying (a hung server)
 
 [limits]
 max_steps = 50
