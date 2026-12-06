@@ -8,7 +8,8 @@ context_window = 128000
 max_steps = 50
 max_output_chars = 16000
 bash_timeout_default = 120
-compact_at = 0.7
+compact_at = 0.8          # compact when the context is this full (share of context_window)
+keep_recent_tokens = 20000  # recent messages kept word for word when compacting
 
 [telegram]
 bot_token = ""

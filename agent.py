@@ -26,7 +26,8 @@ VISION = True  # set False for the rest of the run once the model rejects image 
 
 DEFAULTS = {
     "model": {"base_url": "http://localhost:8000/v1", "model": "", "api_key": "", "context_window": 128000},
-    "limits": {"max_steps": 50, "max_output_chars": 16000, "bash_timeout_default": 120, "compact_at": 0.7},
+    "limits": {"max_steps": 50, "max_output_chars": 16000, "bash_timeout_default": 120, "compact_at": 0.8,
+               "keep_recent_tokens": 20000},
 }
 
 BASH_TOOL = {"type": "function", "function": {
@@ -38,11 +39,61 @@ BASH_TOOL = {"type": "function", "function": {
         "timeout": {"type": "integer", "description": "seconds, default 120, max 1800"}},
         "required": ["command"]}}}
 
-COMPACT_PROMPT = (
-    "[harness] The context window is nearly full and this transcript is about to be archived. "
-    "First, use bash to save any durable facts worth keeping (preferences, decisions, ongoing commitments) "
-    "into memory. Then reply with a concise summary of the session so far: what was discussed and decided, "
-    "the current state, open tasks, and exact details needed to continue any work in progress.")
+# Compaction prompts and method from pi (https://github.com/earendil-works/pi, MIT).
+SUMMARY_SYSTEM = (
+    "You are a context summarization assistant. Your task is to read a conversation between a user and an AI "
+    "assistant, then produce a structured summary following the exact format specified.\n\n"
+    "Do NOT continue the conversation. Do NOT respond to any questions in the conversation. "
+    "ONLY output the structured summary.")
+
+SUMMARY_FORMAT = """Use this EXACT format:
+
+## Goal
+[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
+
+## Constraints & Preferences
+- [Any constraints, preferences, or requirements mentioned by user]
+- [Or "(none)" if none were mentioned]
+
+## Progress
+### Done
+- [x] [Completed tasks/changes]
+
+### In Progress
+- [ ] [Current work]
+
+### Blocked
+- [Issues preventing progress, if any]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale]
+
+## Next Steps
+1. [Ordered list of what should happen next]
+
+## Critical Context
+- [Any data, examples, or references needed to continue]
+- [Or "(none)" if not applicable]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages."""
+
+SUMMARY_PROMPT = ("The messages above are a conversation to summarize. Create a structured context checkpoint "
+                  "summary that another LLM will use to continue the work.\n\n" + SUMMARY_FORMAT)
+
+UPDATE_PROMPT = """The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.
+
+Update the existing structured summary with new information. RULES:
+- PRESERVE all existing information from the previous summary
+- ADD new progress, decisions, and context from the new messages
+- UPDATE the Progress section: move items from "In Progress" to "Done" when completed
+- UPDATE "Next Steps" based on what was accomplished
+- PRESERVE exact file paths, function names, and error messages
+- If something is no longer relevant, you may remove it
+
+""" + SUMMARY_FORMAT
+
+SUMMARY_PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
+SUMMARY_SUFFIX = "\n</summary>"
 
 
 def load_config():
@@ -85,7 +136,8 @@ def llm(cfg, system, messages, tools=True):
     global VISION
     m = cfg["model"]
     body = {"model": m["model"],
-            "messages": [{"role": "system", "content": system}] + [inline_images(x) for x in messages]}
+            "messages": [{"role": "system", "content": system}] +  # "tokens" is ours, not the API's
+                        [{k: v for k, v in inline_images(x).items() if k != "tokens"} for x in messages]}
     if tools:
         body["tools"] = [BASH_TOOL]
     headers = {"Authorization": f"Bearer {m['api_key']}"} if m["api_key"] else {}
@@ -96,8 +148,11 @@ def llm(cfg, system, messages, tools=True):
         return llm(cfg, system, messages, tools)
     if r.status_code >= 400:
         raise RuntimeError(f"model API HTTP {r.status_code}: {r.text[:500]}")
-    msg = r.json()["choices"][0]["message"]
+    data = r.json()
+    msg = data["choices"][0]["message"]
     out = {"role": "assistant", "content": msg.get("content") or ""}
+    if total := (data.get("usage") or {}).get("total_tokens"):
+        out["tokens"] = total  # context size as counted by the API; saved with the transcript
     if tools and msg.get("tool_calls"):
         out["tool_calls"] = [{"id": c.get("id") or f"call_{i}", "type": "function", "function": {
             "name": c["function"]["name"], "arguments": c["function"].get("arguments") or "{}"}}
@@ -234,38 +289,91 @@ def text_of(msg):
 
 # ---------- the loop ----------
 
-def compact(cfg, sid, msgs, request):
-    log.info("compacting")
-    append(sid, msgs, {"role": "user", "content": COMPACT_PROMPT})
-    summary = run_turn(cfg, sid, msgs, request, max_steps=8, compacting=True)
-    dest = archive(sid)
+def clean(text):
+    return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+
+
+def context_tokens(system, msgs):
+    """Tokens in use: the API's count at the last reply, plus ~4 chars per token for what came after it."""
+    last = next((i for i in range(len(msgs) - 1, -1, -1) if "tokens" in msgs[i]), None)
+    if last is None:
+        return (len(system) + len(json.dumps(msgs))) / 4
+    return msgs[last]["tokens"] + len(json.dumps(msgs[last + 1:])) / 4
+
+
+def serialize(msgs):
+    """The conversation as plain text for the summarizer; long tool output is cut."""
+    lines = []
+    for m in msgs:
+        if m["role"] == "tool":
+            t = m["content"]
+            lines.append("[Tool result]: " + (t[:2000] + f"\n\n[... {len(t) - 2000} more characters truncated]" if len(t) > 2000 else t))
+            continue
+        if text := clean(text_of(m)):
+            lines.append(f"[{m['role'].title()}]: {text}")
+        if m.get("tool_calls"):
+            lines.append("[Assistant tool calls]: " + "; ".join(
+                f"{c['function']['name']}({c['function']['arguments']})" for c in m["tool_calls"]))
+    return "\n\n".join(lines)
+
+
+def compact(cfg, sid, msgs, focus=""):
+    """Summarize older messages and keep the recent ones as they are. Returns the new transcript,
+    or None if there is nothing old enough to summarize."""
+    # Keep at least keep_recent_tokens of recent messages, cutting only before a user message
+    # so that tool calls and their results stay together.
+    cut, size = len(msgs), 0
+    for i in range(len(msgs) - 1, -1, -1):
+        size += len(json.dumps(msgs[i])) / 4
+        if msgs[i]["role"] == "user":
+            cut = i
+            if size >= cfg["limits"]["keep_recent_tokens"]:
+                break
+    first = msgs[0]["content"] if msgs else ""
+    previous = first[len(SUMMARY_PREFIX):-len(SUMMARY_SUFFIX)] if isinstance(first, str) and first.startswith(SUMMARY_PREFIX) else ""
+    old = msgs[1 if previous else 0:cut]
+    if not old:
+        return None
+    log.info("compacting %d messages (keeping %d)%s", len(old), len(msgs) - cut, f", focus: {focus}" if focus else "")
+    prompt = f"<conversation>\n{serialize(old)}\n</conversation>\n\n"
+    if previous:
+        prompt += f"<previous-summary>\n{previous}\n</previous-summary>\n\n"
+    prompt += (UPDATE_PROMPT if previous else SUMMARY_PROMPT) + (f"\n\nAdditional focus: {focus}" if focus else "")
+    summary = clean(llm(cfg, SUMMARY_SYSTEM, [{"role": "user", "content": prompt}], tools=False)["content"])
+    archive(sid)
     new = []
-    append(sid, new, {"role": "user", "content":
-        f"[harness] Summary of the earlier conversation (full transcript: {dest}):\n\n{summary}\n\n"
-        f"The request currently being worked on was:\n{request}\n\nContinue working on it."})
+    append(sid, new, {"role": "user", "content": SUMMARY_PREFIX + summary + SUMMARY_SUFFIX})
+    for m in msgs[cut:]:  # old token counts no longer describe this transcript
+        append(sid, new, {k: v for k, v in m.items() if k != "tokens"})
     return new
 
 
-def run_turn(cfg, sid, msgs, request, max_steps, compacting=False):
-    budget = cfg["limits"]["compact_at"] * cfg["model"]["context_window"] * 4  # in chars, ~4 per token
+def run_turn(cfg, sid, msgs, max_steps):
+    window = cfg["model"]["context_window"]
     steps = 0
     while True:
-        if not compacting and len(system_prompt(sid)) + len(json.dumps(msgs)) > budget:
-            msgs = compact(cfg, sid, msgs, request)
+        system = system_prompt(sid)
+        used = context_tokens(system, msgs)
+        if used > cfg["limits"]["compact_at"] * window and (new := compact(cfg, sid, msgs)):
+            msgs = new
+            notice = (f"Context was at {used / window:.0%} of {window:,} tokens, so older messages were "
+                      f"compacted into a summary (now ~{context_tokens(system, msgs) / 1000:.0f}k). /compact does this any time.")
+            log.info(notice)
+            print(f"agent: {notice}", file=sys.stderr)
+            deliver(notice)
         if steps >= max_steps:
             append(sid, msgs, {"role": "user", "content": "[harness] Step limit reached. Give your final answer now, without tools."})
-        resp = llm(cfg, system_prompt(sid), msgs, tools=steps < max_steps)
+        resp = llm(cfg, system, msgs, tools=steps < max_steps)
         append(sid, msgs, resp)
         steps += 1
         if not resp.get("tool_calls"):
-            return re.sub(r"<think>.*?</think>", "", resp["content"], flags=re.S).strip()
+            return clean(resp["content"])
         for call in resp["tool_calls"]:
             append(sid, msgs, {"role": "tool", "tool_call_id": call["id"], "content": exec_call(cfg, sid, call)})
         # Messages that arrived while the tools ran join this turn, with a fresh step budget.
-        if not compacting and (new := drain(sid, "[harness] New message(s) arrived while you were working:\n\n")):
+        if new := drain(sid, "[harness] New message(s) arrived while you were working:\n\n"):
             log.info("mid-turn message: %s", text_of(new)[:200].replace("\n", "\\n"))
             append(sid, msgs, new)
-            request += "\n\n" + text_of(new)
             steps = 0
 
 
@@ -293,15 +401,17 @@ def main():
     ap.add_argument("--new", action="store_true", help="archive the session transcript first")
     ap.add_argument("--image", action="append", default=[], metavar="FILE", help="attach an image (repeatable)")
     ap.add_argument("--queued", action="store_true", help="add no message; run what is already queued")
+    ap.add_argument("--compact", nargs="?", const="", metavar="FOCUS", help="compact the session now (optional focus)")
     ap.add_argument("message", nargs="*")
     a = ap.parse_args()
     sid = a.session
     if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", sid):
         ap.error(f"invalid session id {sid!r}")
     message = " ".join(a.message).strip()
-    if not message and not a.queued and not sys.stdin.isatty():
+    compacting = a.compact is not None
+    if not message and not a.queued and not compacting and not sys.stdin.isatty():
         message = sys.stdin.read().strip()
-    if not (message or a.new or a.queued):
+    if not (message or a.new or a.queued or compacting):
         ap.error("no message given")
 
     (ROOT / "logs").mkdir(parents=True, exist_ok=True)
@@ -319,6 +429,15 @@ def main():
             if not message:
                 print(f"session {sid} reset")
                 return 0
+        if compacting:
+            with locked(lock):
+                msgs = load(sid)
+                system = system_prompt(sid)
+                before = context_tokens(system, msgs)
+                new = compact(cfg, sid, msgs, a.compact)
+            print(f"Compacted: ~{before / 1000:.0f}k → ~{context_tokens(system, new) / 1000:.0f}k tokens." if new
+                  else "Nothing to compact yet.")
+            return 0
         if message:
             enqueue(sid, message, a.image)  # a turn already running in this session will pick it up
         with locked(lock):
@@ -328,7 +447,7 @@ def main():
             log.info("turn start: %s", text_of(msg)[:200].replace("\n", "\\n"))
             msgs = load(sid)
             append(sid, msgs, msg)
-            text = run_turn(cfg, sid, msgs, text_of(msg), cfg["limits"]["max_steps"]) or "(empty reply)"
+            text = run_turn(cfg, sid, msgs, cfg["limits"]["max_steps"]) or "(empty reply)"
             log.info("turn done (%d chars)", len(text))
     except Exception as e:
         log.exception("turn failed")
